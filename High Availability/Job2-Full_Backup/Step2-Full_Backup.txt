@@ -1,0 +1,98 @@
+-- =====================================================================================
+Dynamic_Full_Backup
+
+-- =====================================================================================
+
+SET NOCOUNT ON;
+
+DECLARE @DBName        NVARCHAR(255);
+DECLARE @BackupPath    NVARCHAR(500);
+DECLARE @FileName      NVARCHAR(500);
+DECLARE @BackupName    NVARCHAR(500);
+DECLARE @NetworkRoot   NVARCHAR(255) = N'\\<BackupShareServer>\SQL_Backups\<ServerName>\Full\';   -- Update path as needed
+DECLARE @DateStamp     NVARCHAR(20)  = CONVERT(NVARCHAR, GETDATE(), 112);   -- YYYYMMDD format
+DECLARE @TimeStamp     NVARCHAR(20)  = REPLACE(CONVERT(NVARCHAR, GETDATE(), 108), ':', '');  -- HHMMSS format
+DECLARE @SQL           NVARCHAR(MAX);
+DECLARE @BackupSetId   INT;
+DECLARE @ErrMsg        NVARCHAR(4000);
+
+-- Cursor loops through all ONLINE databases, excluding system databases
+DECLARE db_cursor CURSOR LOCAL FAST_FORWARD FOR
+    SELECT name
+    FROM sys.databases
+    WHERE state_desc = 'ONLINE'
+      AND name NOT IN ('master', 'tempdb', 'model', 'msdb')
+    ORDER BY name;
+
+OPEN db_cursor;
+FETCH NEXT FROM db_cursor INTO @DBName;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    BEGIN TRY
+
+        -- Build the path and file name dynamically for each database
+        SET @BackupPath = @NetworkRoot + @DBName + '\';
+        SET @FileName   = @BackupPath + @DBName + '_backup_' + @DateStamp + '_' + @TimeStamp + '.bak';
+        SET @BackupName = @DBName + ' - Full Backup - ' + @DateStamp + '_' + @TimeStamp;
+
+        -- Create the database's backup folder if it doesn't exist
+        EXECUTE master.dbo.xp_create_subdir @BackupPath;
+
+        -- Run the full backup with professional options
+        SET @SQL = N'
+            BACKUP DATABASE [' + @DBName + N']
+            TO DISK = N''' + @FileName + N'''
+            WITH NOFORMAT, NOINIT,
+                 NAME = N''' + @BackupName + N''',
+                 SKIP, REWIND, NOUNLOAD,
+                 COMPRESSION, CHECKSUM, STATS = 10;';
+
+        EXEC sp_executesql @SQL;
+        PRINT 'Backup succeeded: ' + @DBName + ' -> ' + @FileName;
+
+        -- Get the latest backup set position from msdb for verification
+        SELECT @BackupSetId = position
+        FROM msdb..backupset
+        WHERE database_name = @DBName
+          AND backup_set_id = (
+                SELECT MAX(backup_set_id)
+                FROM msdb..backupset
+                WHERE database_name = @DBName
+          );
+
+        IF @BackupSetId IS NULL
+        BEGIN
+            RAISERROR(N'Verify failed. Backup information for database ''%s'' not found.', 16, 1, @DBName);
+        END
+        ELSE
+        BEGIN
+            -- Verify the backup integrity
+            SET @SQL = N'
+                RESTORE VERIFYONLY
+                FROM DISK = N''' + @FileName + N'''
+                WITH FILE = ' + CAST(@BackupSetId AS NVARCHAR(10)) + N', NOUNLOAD, NOREWIND, CHECKSUM;';
+
+            EXEC sp_executesql @SQL;
+            PRINT 'Verify succeeded: ' + @DBName;
+        END
+
+    END TRY
+    BEGIN CATCH
+        -- Log the error and continue with the remaining databases instead of stopping the whole step
+        SET @ErrMsg = ERROR_MESSAGE();
+        PRINT 'Backup/Verify FAILED for: ' + @DBName;
+        PRINT 'Error Line : ' + CAST(ERROR_LINE() AS NVARCHAR);
+        PRINT 'Error Msg  : ' + @ErrMsg;
+        -- Uncomment the next line if any partial failure should fail the whole job step in Job History
+        -- RAISERROR(@ErrMsg, 16, 1);
+    END CATCH
+
+    FETCH NEXT FROM db_cursor INTO @DBName;
+END
+
+CLOSE db_cursor;
+DEALLOCATE db_cursor;
+
+PRINT 'All databases processed.';
+GO

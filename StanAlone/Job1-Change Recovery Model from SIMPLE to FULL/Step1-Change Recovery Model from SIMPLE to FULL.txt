@@ -1,0 +1,101 @@
+/*
+============================================================
+ Script: Change Recovery Model from SIMPLE to FULL
+         + Immediate Full Backup for the changed databases only
+============================================================
+ A database that just moved from SIMPLE to FULL recovery still behaves
+ like SIMPLE for log truncation purposes until a Full backup establishes
+ its log chain. This script takes that Full backup immediately after the
+ change - only for the databases it just changed, not for any database
+ that was already on FULL recovery.
+============================================================
+*/
+SET NOCOUNT ON;
+
+DECLARE @DBName        SYSNAME;
+DECLARE @OldModel      NVARCHAR(60);
+DECLARE @SQL           NVARCHAR(MAX);
+DECLARE @NetworkRoot   NVARCHAR(255) = N'\\<BackupShareServer>\SQL_Backups\<ServerName>\Full';   -- Update path as needed
+DECLARE @BackupPath    NVARCHAR(500);
+DECLARE @FileName      NVARCHAR(500);
+DECLARE @BackupName    NVARCHAR(500);
+DECLARE @DateStamp     NVARCHAR(20)  = CONVERT(NVARCHAR, GETDATE(), 112);
+DECLARE @TimeStamp     NVARCHAR(20)  = REPLACE(CONVERT(NVARCHAR, GETDATE(), 108), ':', '');
+DECLARE @BackupSetId   INT;
+DECLARE @ErrMsg        NVARCHAR(4000);
+
+DECLARE db_cursor CURSOR FOR
+    SELECT name, recovery_model_desc
+    FROM sys.databases
+    WHERE state_desc = 'ONLINE'
+      AND name NOT IN ('master', 'tempdb', 'model', 'msdb')
+      AND recovery_model_desc = 'SIMPLE';
+
+OPEN db_cursor;
+FETCH NEXT FROM db_cursor INTO @DBName, @OldModel;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @SQL = N'ALTER DATABASE ' + QUOTENAME(@DBName) + N' SET RECOVERY FULL WITH NO_WAIT;';
+
+    BEGIN TRY
+        EXEC sp_executesql @SQL;
+        PRINT 'Database [' + @DBName + '] changed from ' + @OldModel + ' to FULL';
+
+        -- Immediately take a Full backup for THIS database only, since it just
+        -- moved to FULL recovery and needs a base backup to start its log chain.
+        BEGIN TRY
+            SET @BackupPath = @NetworkRoot + @DBName + '\';
+            SET @FileName   = @BackupPath + @DBName + '_backup_' + @DateStamp + '_' + @TimeStamp + '.bak';
+            SET @BackupName = @DBName + ' - Full Backup (post recovery model change) - ' + @DateStamp + '_' + @TimeStamp;
+
+            EXECUTE master.dbo.xp_create_subdir @BackupPath;
+
+            SET @SQL = N'
+                BACKUP DATABASE ' + QUOTENAME(@DBName) + N'
+                TO DISK = N''' + @FileName + N'''
+                WITH NOFORMAT, NOINIT,
+                     NAME = N''' + @BackupName + N''',
+                     SKIP, REWIND, NOUNLOAD,
+                     COMPRESSION, CHECKSUM, STATS = 10;';
+            EXEC sp_executesql @SQL;
+            PRINT 'Full backup succeeded for: ' + @DBName + ' -> ' + @FileName;
+
+            -- Verify the backup
+            SELECT @BackupSetId = position
+            FROM msdb..backupset
+            WHERE database_name = @DBName
+              AND backup_set_id = (
+                    SELECT MAX(backup_set_id)
+                    FROM msdb..backupset
+                    WHERE database_name = @DBName
+              );
+
+            IF @BackupSetId IS NOT NULL
+            BEGIN
+                SET @SQL = N'
+                    RESTORE VERIFYONLY
+                    FROM DISK = N''' + @FileName + N'''
+                    WITH FILE = ' + CAST(@BackupSetId AS NVARCHAR(10)) + N', NOUNLOAD, NOREWIND, CHECKSUM;';
+                EXEC sp_executesql @SQL;
+                PRINT 'Verify succeeded: ' + @DBName;
+            END
+        END TRY
+        BEGIN CATCH
+            SET @ErrMsg = ERROR_MESSAGE();
+            PRINT 'Post-change Full Backup FAILED for: ' + @DBName;
+            PRINT 'Error: ' + @ErrMsg;
+        END CATCH
+
+    END TRY
+    BEGIN CATCH
+        PRINT 'FAILED to change recovery model for: ' + @DBName;
+        PRINT 'Error: ' + ERROR_MESSAGE();
+    END CATCH;
+
+    FETCH NEXT FROM db_cursor INTO @DBName, @OldModel;
+END
+
+CLOSE db_cursor;
+DEALLOCATE db_cursor;
+GO

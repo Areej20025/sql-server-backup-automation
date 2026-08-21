@@ -1,0 +1,18 @@
+--Cleanup_Backup_History
+-- Cleans up msdb backup/restore history older than 2 months.
+-- Prevents msdb from growing indefinitely and keeps backupset queries fast.
+-- =====================================================================================
+SET NOCOUNT ON;
+DECLARE @HistoryCutoff DATETIME = GETDATE() - 60;   --  (60 Days)
+DECLARE @ErrMsg        NVARCHAR(4000);
+
+BEGIN TRY
+    EXEC msdb.dbo.sp_delete_backuphistory @oldest_date = @HistoryCutoff;
+    PRINT 'Backup history older than ' + CONVERT(NVARCHAR, @HistoryCutoff, 120) + ' deleted successfully.';
+END TRY
+BEGIN CATCH
+    SET @ErrMsg = ERROR_MESSAGE();
+    PRINT 'Backup history cleanup FAILED: ' + @ErrMsg;
+    RAISERROR(@ErrMsg, 16, 1);
+END CATCH
+GO

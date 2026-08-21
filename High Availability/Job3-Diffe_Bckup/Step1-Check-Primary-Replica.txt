@@ -1,0 +1,57 @@
+-- #####################################################################################
+-- STEP 1: Check_Backup_Replica
+-- Server-level check (separate first step) - stops the job if this server is not
+-- currently the PRIMARY replica.
+--
+-- Note: AG Backup Preference is set to "Any Replica" at the AG level (to avoid backup
+-- failures if a secondary is temporarily unable to take backups for any technical
+-- reason). To prevent duplicate backups running simultaneously on multiple replicas,
+-- this script enforces its OWN rule at the job level: only the current PRIMARY
+-- replica proceeds with the backup, regardless of what "Any Replica" allows.
+-- #####################################################################################
+
+DECLARE @IsBackupReplica BIT = 0;
+DECLARE @SampleDBName    NVARCHAR(255);
+DECLARE @RoleDesc        NVARCHAR(60);
+
+IF EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1)
+BEGIN
+    -- Server is part of an Availability Group -> get any database in an AG on this instance
+    SELECT TOP 1 @SampleDBName = d.name
+    FROM sys.databases d
+    INNER JOIN sys.dm_hadr_database_replica_states rs ON rs.database_id = d.database_id
+    WHERE rs.is_local = 1;
+
+    IF @SampleDBName IS NOT NULL
+    BEGIN
+        -- Get this replica's current role (PRIMARY or SECONDARY)
+        SELECT @RoleDesc = ars.role_desc
+        FROM sys.dm_hadr_availability_replica_states ars
+        WHERE ars.is_local = 1;
+
+        IF @RoleDesc = 'PRIMARY'
+            SET @IsBackupReplica = 1;
+        ELSE
+            SET @IsBackupReplica = 0;
+    END
+    ELSE
+    BEGIN
+        -- No databases are actually in an AG even though the instance is registered in one -> treat as standalone
+        SET @IsBackupReplica = 1;
+    END
+END
+ELSE
+BEGIN
+    -- Server is not part of any Availability Group -> standalone -> always treated as the backup source
+    SET @IsBackupReplica = 1;
+END
+
+IF @IsBackupReplica = 0
+BEGIN
+    RAISERROR('This server/replica is currently SECONDARY. Only the PRIMARY replica takes backups in this setup. Stopping job here.', 16, 1);
+END
+ELSE
+BEGIN
+    PRINT 'This server is the current PRIMARY replica (or standalone). Continue to next step.';
+END
+GO
