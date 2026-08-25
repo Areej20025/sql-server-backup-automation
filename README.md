@@ -62,7 +62,6 @@ Each job is built as a sequence of SQL Agent steps, so if one step fails, the Jo
 ```
 SQL-Server-Backup-Automation/
 ├── README.md
-├── LICENSE
 ├── docs/
 │   └── architecture-diagram.svg
 ├── High Availability/
@@ -119,6 +118,3 @@ This project is under active development. Feedback and suggestions are welcome. 
 - Sending an automatic email notification whenever a backup job fails.
 - Ongoing improvements to the existing scripts as they get used in real environments.
 
-## License
-
-MIT — see [LICENSE](LICENSE).
